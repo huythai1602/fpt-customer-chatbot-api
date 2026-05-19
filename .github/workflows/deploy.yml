@@ -1,0 +1,43 @@
+name: Deploy FastAPI to EC2
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy on EC2 over SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER || 'ubuntu' }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            APP_DIR="$HOME/fpt-customer-chatbot-api"
+            cd "$APP_DIR"
+            git pull origin main
+
+            cat > .env <<'ENVEOF'
+            PROJECT_NAME=fpt-customer-chatbot-api
+            DATABASE_URL=${{ secrets.DATABASE_URL }}
+            SECRET_KEY=${{ secrets.SECRET_KEY }}
+            ALGORITHM=HS256
+            ACCESS_TOKEN_EXPIRE_MINUTES=30
+            AWS_REGION=ap-southeast-1
+            AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}
+            AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}
+            S3_BUCKET_NAME=${{ secrets.S3_BUCKET_NAME }}
+            S3_UPLOAD_PREFIX=uploads
+            AI_CORE_URL=http://localhost:8001
+            ENVEOF
+
+            docker compose down
+            docker compose up -d --build
+            docker image prune -f
+            docker compose ps
