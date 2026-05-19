@@ -1,4 +1,4 @@
-name: Deploy FastAPI to EC2
+name: CI/CD Deploy FastAPI to EC2
 
 on:
   push:
@@ -6,38 +6,119 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
-  deploy:
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
 
     steps:
-      - name: Deploy on EC2 over SSH
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Python compile check
+        run: python -m compileall .
+
+      - name: Run configured linter
+        shell: bash
+        run: |
+          if [ -f ".ruff.toml" ] || grep -q "\[tool.ruff\]" pyproject.toml 2>/dev/null; then
+            python -m pip install ruff
+            ruff check .
+          elif [ -f ".flake8" ] || grep -q "\[flake8\]" setup.cfg 2>/dev/null || grep -q "\[flake8\]" tox.ini 2>/dev/null; then
+            python -m pip install flake8
+            flake8 .
+          else
+            echo "No ruff/flake8 configuration found; skipping linter."
+          fi
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    needs: lint
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests or smoke check
+        shell: bash
+        run: |
+          if [ -d "tests" ]; then
+            pytest -q
+          else
+            python -c "import main; print('FastAPI import smoke check OK')"
+          fi
+
+  build-docker-image:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t fastapi-chatbot-api:test .
+
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+    needs:
+      - lint
+      - test
+      - build-docker-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    env:
+      REPO_URL: https://github.com/${{ github.repository }}.git
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
+      SECRET_KEY: ${{ secrets.SECRET_KEY }}
+      S3_UPLOAD_PREFIX: uploads
+      AI_CORE_URL: http://localhost:8001
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deploy over SSH
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER || 'ubuntu' }}
+          username: ec2-user
           key: ${{ secrets.EC2_SSH_KEY }}
-          script: |
-            set -e
-            APP_DIR="$HOME/fpt-customer-chatbot-api"
-            cd "$APP_DIR"
-            git pull origin main
-
-            cat > .env <<'ENVEOF'
-            PROJECT_NAME=fpt-customer-chatbot-api
-            DATABASE_URL=${{ secrets.DATABASE_URL }}
-            SECRET_KEY=${{ secrets.SECRET_KEY }}
-            ALGORITHM=HS256
-            ACCESS_TOKEN_EXPIRE_MINUTES=30
-            AWS_REGION=ap-southeast-1
-            AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}
-            AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}
-            S3_BUCKET_NAME=${{ secrets.S3_BUCKET_NAME }}
-            S3_UPLOAD_PREFIX=uploads
-            AI_CORE_URL=http://localhost:8001
-            ENVEOF
-
-            docker compose down
-            docker compose up -d --build
-            docker image prune -f
-            docker compose ps
+          envs: REPO_URL,DATABASE_URL,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,AWS_REGION,S3_BUCKET_NAME,SECRET_KEY,S3_UPLOAD_PREFIX,AI_CORE_URL
+          script_path: scripts/deploy.sh

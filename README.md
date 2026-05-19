@@ -263,35 +263,89 @@ curl http://<ec2-public-ip>:8000/docs
 
 The GitHub Actions workflow is located at `.github/workflows/deploy.yml`.
 
-Add these GitHub repository secrets:
+Expected GitHub Actions graph:
+
+```text
+Lint -> Test -> Build Docker Image -> Deploy to EC2
+```
+
+The workflow runs on pushes to `main` and can also be started manually with `workflow_dispatch`. The deploy job runs only for pushes to `main` after lint, tests, and Docker build validation pass.
+
+### Push Project to GitHub
+
+```bash
+git init -b main
+git remote add origin https://github.com/huythai1602/fpt-customer-chatbot-api.git
+git add .
+git commit -m "Initial FastAPI AWS deployment project"
+git push -u origin main
+```
+
+### GitHub Secrets
+
+Add these repository secrets in GitHub:
 
 | Secret Name | Description |
 |---|---|
-| `AWS_ACCESS_KEY_ID` | IAM user access key |
-| `AWS_SECRET_ACCESS_KEY` | IAM user secret key |
-| `EC2_HOST` | EC2 public IP |
+| `EC2_HOST` | EC2 public IP or DNS name |
 | `EC2_SSH_KEY` | Private key for EC2 SSH access |
 | `DATABASE_URL` | Full RDS connection string |
+| `AWS_ACCESS_KEY_ID` | IAM user access key |
+| `AWS_SECRET_ACCESS_KEY` | IAM user secret key |
+| `AWS_REGION` | AWS region, for example `ap-southeast-1` |
 | `S3_BUCKET_NAME` | S3 bucket name |
-| `SECRET_KEY` | JWT signing secret |
-| `EC2_USER` | Optional, use `ec2-user` for Amazon Linux 2023 or `ubuntu` for Ubuntu |
+| `SECRET_KEY` | Optional JWT signing secret. If omitted, `scripts/deploy.sh` generates or preserves one on EC2. |
 
-Deployment flow:
+Do not paste secrets into the workflow file. The workflow passes them as environment variables to `scripts/deploy.sh`, which writes the EC2 `.env` file without printing secret values.
 
-1. Push to the `main` branch.
-2. GitHub Actions SSHs into EC2.
-3. EC2 runs `git pull origin main`.
-4. The workflow writes the production `.env` file.
-5. EC2 rebuilds the Docker image locally.
-6. Docker Compose restarts the FastAPI container.
+### Prepare Amazon Linux 2023 EC2
 
-Manual deployment command on EC2:
+SSH into the EC2 instance and install Git plus Docker:
 
 ```bash
-cd ~/fpt-customer-chatbot-api
-git pull origin main
-docker compose up -d --build
-docker compose ps
+sudo dnf update -y
+sudo dnf install -y git docker
+sudo systemctl enable --now docker
+sudo usermod -aG docker ec2-user
+newgrp docker
+docker --version
+docker compose version
+```
+
+Make sure the EC2 security group allows inbound:
+
+- SSH `22` from your IP
+- TCP `8000` from your IP or required test range
+
+### Deployment Flow
+
+1. Push to the `main` branch.
+2. GitHub Actions checks out the code.
+3. `Lint` installs dependencies, runs `python -m compileall .`, and runs ruff/flake8 only if configured.
+4. `Test` runs `pytest -q` if the `tests/` folder exists.
+5. `Build Docker Image` runs `docker build -t fastapi-chatbot-api:test .`.
+6. `Deploy to EC2` SSHs as `ec2-user`.
+7. `scripts/deploy.sh` clones to `~/fastapi-devops-pipeline` if needed, otherwise resets to `origin/main`.
+8. The script writes `.env` from GitHub Secrets.
+9. The script runs `docker compose down --remove-orphans` and `docker compose up -d --build`.
+10. The script runs `docker ps` and verifies `curl -f http://localhost:8000/health`.
+
+### Verify Deployment
+
+From your browser:
+
+```text
+http://<EC2_HOST>:8000/health
+http://<EC2_HOST>:8000/docs
+```
+
+From EC2:
+
+```bash
+cd ~/fastapi-devops-pipeline
+docker ps
+docker logs -f fastapi-chatbot-api
+curl -f http://localhost:8000/health
 ```
 
 ## 8. API Documentation
